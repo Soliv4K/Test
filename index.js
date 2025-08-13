@@ -1,4 +1,5 @@
-/* ---------- QUEST POOLS ---------- */const { Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder, PermissionFlagsBits, ButtonBuilder, ButtonStyle, ActionRowBuilder, EmbedBuilder } = require('discord.js');
+/* ---------- QUEST POOLS ---------- */
+const { Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder, PermissionFlagsBits, ButtonBuilder, ButtonStyle, ActionRowBuilder, EmbedBuilder, ActivityType } = require('discord.js');
 const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
 const http = require('http');
@@ -191,6 +192,7 @@ async function cleanupInactiveQuests() {
     logToChannel(`Quest cleanup error: ${error.message}`, 'ERROR');
   }
 }
+
 const quests = {
   Easy: [
     { thing: "Tofu bandits stealing breadcrumbs at Astrub market",
@@ -752,8 +754,8 @@ client.once('ready', async () => {
   console.log(`🤖 ${readyMsg}`);
   logToChannel(readyMsg, 'INFO');
   
-  // Set bot status
-  client.user.setActivity('Managing Wakfu Quests', { type: 'WATCHING' });
+  // Set bot status - FIXED: Use proper ActivityType
+  client.user.setActivity('Managing Wakfu Quests', { type: ActivityType.Watching });
   
   // Initialize global variables
   global.questData = global.questData || {};
@@ -807,10 +809,31 @@ client.on('warn', (warning) => {
 
 /* ---------- INTERACTIONS ---------- */
 client.on('interactionCreate', async interaction => {
-  if (interaction.isChatInputCommand()) {
-    await handleSlashCommand(interaction);
-  } else if (interaction.isButton()) {
-    await handleButtonClick(interaction);
+  try {
+    if (interaction.isChatInputCommand()) {
+      await handleSlashCommand(interaction);
+    } else if (interaction.isButton()) {
+      await handleButtonClick(interaction);
+    }
+  } catch (error) {
+    console.error('Error handling interaction:', error);
+    logToChannel(`Interaction error: ${error.message}`, 'ERROR');
+    
+    // Attempt to respond to the interaction if we haven't already
+    try {
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({
+          content: "❌ An error occurred while processing your request. Please try again.",
+          ephemeral: true
+        });
+      } else if (interaction.deferred) {
+        await interaction.editReply({
+          content: "❌ An error occurred while processing your request. Please try again."
+        });
+      }
+    } catch (replyError) {
+      console.error('Error sending error reply:', replyError);
+    }
   }
 });
 
@@ -818,447 +841,495 @@ async function handleSlashCommand(interaction) {
   const { commandName } = interaction;
   const OWNER_PASSWORD = "DreamIsTheBest";
   
-  if (commandName === 'setlogchannel') {
-    const password = interaction.options.getString('password');
-    const channel = interaction.options.getChannel('channel');
-    
-    if (password !== OWNER_PASSWORD) {
-      return await interaction.reply({
-        content: "❌ Invalid password! Access denied.",
-        ephemeral: true
-      });
+  try {
+    // Defer reply for potentially long-running commands
+    if (['randomizer', 'giverewards', 'stats'].includes(commandName)) {
+      await interaction.deferReply();
     }
     
-    if (!channel.isTextBased()) {
-      return await interaction.reply({
-        content: "❌ Please select a text channel for logging.",
-        ephemeral: true
-      });
-    }
-    
-    logChannelId = channel.id;
-    liveLogChannelId = channel.id;
-    
-    const successEmbed = new EmbedBuilder()
-      .setColor(0x00ff00)
-      .setTitle("🔧 Logging Channel Set")
-      .setDescription(`Bot logs will now be sent to ${channel}`)
-      .addFields([
-        { name: "Channel", value: `${channel}`, inline: true },
-        { name: "Channel ID", value: `${channel.id}`, inline: true }
-      ])
-      .setTimestamp();
-    
-    await interaction.reply({ embeds: [successEmbed], ephemeral: true });
-    
-    // Send test log and create live log message
-    logToChannel(`Logging channel set to #${channel.name} by ${interaction.user.tag}`, 'INFO');
-    
-    // Create initial live log message
-    const initialLiveEmbed = new EmbedBuilder()
-      .setColor(0x0099ff)
-      .setTitle("📊 Live Bot Status")
-      .setDescription("🟢 **Initializing...** - Setting up live updates")
-      .setTimestamp();
-    
-    try {
-      const liveMessage = await channel.send({ embeds: [initialLiveEmbed] });
-      liveLogMessageId = liveMessage.id;
+    if (commandName === 'setlogchannel') {
+      const password = interaction.options.getString('password');
+      const channel = interaction.options.getChannel('channel');
       
-      // Update immediately
-      setTimeout(() => updateLiveLog(), 2000);
-    } catch (err) {
-      console.error('Error creating live log message:', err);
-    }
-    
-  } else if (commandName === 'botlogs') {
-    const password = interaction.options.getString('password');
-    
-    if (password !== OWNER_PASSWORD) {
-      return await interaction.reply({
-        content: "❌ Invalid password! Access denied.",
-        ephemeral: true
-      });
-    }
-    
-    if (!logChannelId) {
-      return await interaction.reply({
-        content: "❌ No logging channel set! Use `/setlogchannel` first.",
-        ephemeral: true
-      });
-    }
-    
-    // Force an immediate update of the live log
-    await updateLiveLog();
-    
-    await interaction.reply({
-      content: `✅ Live log updated! Check <#${logChannelId}> for the latest status.`,
-      ephemeral: true
-    });
-    
-    logToChannel(`Manual log update requested by ${interaction.user.tag}`, 'INFO');
-    
-  } else if (commandName === 'refreshthisquest') {
-    const password = interaction.options.getString('password');
-    
-    if (password !== OWNER_PASSWORD) {
-      return await interaction.reply({
-        content: "❌ Invalid password! Only Game Masters can refresh quests.",
-        ephemeral: true
-      });
-    }
-    
-    if (!interaction.channel.isThread()) {
-      return await interaction.reply({
-        content: "❌ This command can only be used in quest threads!",
-        ephemeral: true
-      });
-    }
-    
-    // Check if this is an active quest thread
-    const threadId = interaction.channel.id;
-    const activeQuest = await new Promise((resolve) => {
-      db.get(`
-        SELECT aq.*, p.username, p.discord_id 
-        FROM active_quests aq 
-        JOIN players p ON aq.player_id = p.id 
-        WHERE aq.thread_id = ? AND aq.status = 'active'
-      `, [threadId], (err, row) => {
-        if (err) resolve(null);
-        else resolve(row);
-      });
-    });
-    
-    if (!activeQuest) {
-      return await interaction.reply({
-        content: "❌ This thread doesn't have an active quest to refresh!",
-        ephemeral: true
-      });
-    }
-    
-    // Reset the quest creation time to current time (extends by 7 days)
-    db.run("UPDATE active_quests SET created_at = CURRENT_TIMESTAMP WHERE id = ?", [activeQuest.id], (err) => {
-      if (err) {
-        return interaction.reply({
-          content: "❌ Error refreshing quest timer.",
-          ephemeral: true
-        });
-      }
-    });
-    
-    // Clear warning flag
-    const warningKey = `warned_${activeQuest.id}`;
-    if (global.questWarnings && global.questWarnings[warningKey]) {
-      delete global.questWarnings[warningKey];
-    }
-    
-    const refreshEmbed = new EmbedBuilder()
-      .setColor(0x00ff00)
-      .setTitle("🔄 Quest Timer Refreshed!")
-      .setDescription(`Quest timer has been reset to 7 days from now`)
-      .addFields([
-        { name: "🎯 Quest Claimer", value: `<@${activeQuest.discord_id}>` },
-        { name: "👤 Refreshed By", value: `${interaction.user.tag}` },
-        { name: "⏰ New Expiry", value: `<t:${Math.floor((Date.now() + CLAIMED_QUEST_TIMEOUT) / 1000)}:R>` }
-      ])
-      .setTimestamp();
-    
-    await interaction.reply({ embeds: [refreshEmbed] });
-    
-    logToChannel(`Quest timer refreshed by ${interaction.user.tag} for ${activeQuest.username}'s quest`, 'INFO');
-    
-  } else if (commandName === 'randomizer') {
-    if (!interaction.member.permissions.has('Administrator')) {
-      return await interaction.reply({
-        content: "🚫 You need Administrator permission to use this command.",
-        ephemeral: true
-      });
-    }
-
-    const roll = Math.random();
-    let mode = "Easy";
-    if (roll < 0.05) mode = "Unique";
-    else if (roll < 0.25) mode = "Hard";
-    else if (roll < 0.6) mode = "Medium";
-
-    const quest = pick(quests[mode]);
-    const twist = (mode === "Hard" || mode === "Unique") && chance(20) ? pick(twists) : null;
-    const host = interaction.user.username;
-
-    const fields = [
-      { name: "🛡️ Mode", value: mode, inline: true },
-      { name: "⚔️ Encounter", value: quest.thing },
-      { name: "📍 Requirement", value: quest.requirement },
-      { name: "🎁 Reward", value: quest.reward },
-      { name: "👤 Quest Host", value: host }
-    ];
-
-    if (quest.debuff) fields.push({ name: "🚫 Restriction", value: quest.debuff });
-    if (twist) fields.push({ name: "🎲 Twist", value: twist });
-
-    const embed = new EmbedBuilder()
-      .setColor(mode === "Easy" ? 0x00ccff : mode === "Medium" ? 0xffaa00 : mode === "Hard" ? 0xff4444 : 0x9932CC)
-      .setTitle("🎰 Wakfu Quest Roulette")
-      .addFields(fields)
-      .setTimestamp();
-
-    const message = await interaction.reply({ embeds: [embed], fetchReply: true });
-
-    // Log quest creation
-    logToChannel(`Quest created: ${mode} - "${quest.thing}" by ${interaction.user.tag}`, 'INFO');
-
-    // Create thread for quest claiming
-    const thread = await message.startThread({
-      name: `Quest: ${quest.thing.substring(0, 50)}...`,
-      autoArchiveDuration: 1440, // 24 hours
-      reason: 'Quest claiming thread'
-    });
-
-    // Create claim button
-    const claimButton = new ButtonBuilder()
-      .setCustomId('claim_quest')
-      .setLabel('🎯 Claim Quest')
-      .setStyle(ButtonStyle.Primary);
-
-    const row = new ActionRowBuilder().addComponents(claimButton);
-
-    const claimEmbed = new EmbedBuilder()
-      .setColor(0x00ff00)
-      .setTitle("🎯 Quest Available!")
-      .setDescription("Would you like to claim this quest? Click the button below!")
-      .addFields([
-        { name: "Quest Host", value: `<@${interaction.user.id}>`, inline: true },
-        { name: "Mode", value: mode, inline: true }
-      ]);
-
-    await thread.send({ 
-      embeds: [claimEmbed], 
-      components: [row],
-      content: `Quest hosted by <@${interaction.user.id}>`
-    });
-
-    // Store quest data for later use
-    global.questData = global.questData || {};
-    global.questData[thread.id] = {
-      quest: quest,
-      mode: mode,
-      hostId: interaction.user.id,
-      twist: twist
-    };
-
-  } else if (commandName === 'giverewards') {
-    const targetUser = interaction.options.getUser('player');
-    
-    // Check if there's an active quest in this thread
-    if (!interaction.channel.isThread()) {
-      return await interaction.reply({
-        content: "❌ This command can only be used in quest threads!",
-        ephemeral: true
-      });
-    }
-
-    // Check if user is the quest host
-    const questData = global.questData?.[interaction.channel.id];
-    if (!questData || questData.hostId !== interaction.user.id) {
-      return await interaction.reply({
-        content: "❌ Only the quest host can give rewards!",
-        ephemeral: true
-      });
-    }
-
-    // Check if the target user claimed this quest
-    db.get("SELECT * FROM active_quests WHERE thread_id = ? AND player_id = (SELECT id FROM players WHERE discord_id = ?)", 
-           [interaction.channel.id, targetUser.id], async (err, questRecord) => {
-      if (err || !questRecord) {
+      if (password !== OWNER_PASSWORD) {
         return await interaction.reply({
-          content: "❌ This user hasn't claimed this quest!",
+          content: "❌ Invalid password! Access denied.",
           ephemeral: true
         });
       }
-
+      
+      if (!channel.isTextBased()) {
+        return await interaction.reply({
+          content: "❌ Please select a text channel for logging.",
+          ephemeral: true
+        });
+      }
+      
+      logChannelId = channel.id;
+      liveLogChannelId = channel.id;
+      
+      const successEmbed = new EmbedBuilder()
+        .setColor(0x00ff00)
+        .setTitle("🔧 Logging Channel Set")
+        .setDescription(`Bot logs will now be sent to ${channel}`)
+        .addFields([
+          { name: "Channel", value: `${channel}`, inline: true },
+          { name: "Channel ID", value: `${channel.id}`, inline: true }
+        ])
+        .setTimestamp();
+      
+      await interaction.reply({ embeds: [successEmbed], ephemeral: true });
+      
+      // Send test log and create live log message
+      logToChannel(`Logging channel set to #${channel.name} by ${interaction.user.tag}`, 'INFO');
+      
+      // Create initial live log message
+      const initialLiveEmbed = new EmbedBuilder()
+        .setColor(0x0099ff)
+        .setTitle("📊 Live Bot Status")
+        .setDescription("🟢 **Initializing...** - Setting up live updates")
+        .setTimestamp();
+      
       try {
-        // Give XP and level up
-        const levelResult = await updatePlayerXP(questRecord.player_id, questData.quest.xp);
+        const liveMessage = await channel.send({ embeds: [initialLiveEmbed] });
+        liveLogMessageId = liveMessage.id;
         
-        // Add items to inventory
-        for (const item of questData.quest.items) {
-          await addItemToInventory(questRecord.player_id, item);
-        }
-
-        // Mark quest as completed
-        db.run("UPDATE active_quests SET status = 'completed' WHERE id = ?", [questRecord.id]);
-
-        const rewardEmbed = new EmbedBuilder()
-          .setColor(0x00ff00)
-          .setTitle("🎁 Quest Rewards Given!")
-          .setDescription(`<@${targetUser.id}> has received their quest rewards!`)
-          .addFields([
-            { name: "XP Gained", value: `+${questData.quest.xp} XP`, inline: true },
-            { name: "Level", value: `${levelResult.oldLevel} → ${levelResult.newLevel}`, inline: true },
-            { name: "Items Received", value: questData.quest.items.join(", ") || "None" }
-          ]);
-
-        if (levelResult.newLevel > levelResult.oldLevel) {
-          rewardEmbed.setDescription(
-            `🎉 <@${targetUser.id}> has leveled up and received their quest rewards!`
-          );
-        }
-
-        await interaction.reply({ embeds: [rewardEmbed] });
-
-        // Log reward giving
-        logToChannel(`Rewards given: ${questData.quest.xp} XP + items to ${targetUser.tag} by ${interaction.user.tag}`, 'INFO');
-
-      } catch (error) {
-        console.error('Error giving rewards:', error);
-        await interaction.reply({
-          content: "❌ An error occurred while giving rewards.",
+        // Update immediately
+        setTimeout(() => updateLiveLog(), 2000);
+      } catch (err) {
+        console.error('Error creating live log message:', err);
+      }
+      
+    } else if (commandName === 'botlogs') {
+      const password = interaction.options.getString('password');
+      
+      if (password !== OWNER_PASSWORD) {
+        return await interaction.reply({
+          content: "❌ Invalid password! Access denied.",
           ephemeral: true
         });
       }
-    });
-
-  } else if (commandName === 'stats') {
-    const targetUser = interaction.options.getUser('user') || interaction.user;
-    
-    try {
-      const player = await new Promise((resolve, reject) => {
-        db.get("SELECT * FROM players WHERE discord_id = ?", [targetUser.id], (err, row) => {
-          if (err) reject(err);
+      
+      if (!logChannelId) {
+        return await interaction.reply({
+          content: "❌ No logging channel set! Use `/setlogchannel` first.",
+          ephemeral: true
+        });
+      }
+      
+      // Force an immediate update of the live log
+      await updateLiveLog();
+      
+      await interaction.reply({
+        content: `✅ Live log updated! Check <#${logChannelId}> for the latest status.`,
+        ephemeral: true
+      });
+      
+      logToChannel(`Manual log update requested by ${interaction.user.tag}`, 'INFO');
+      
+    } else if (commandName === 'refreshthisquest') {
+      const password = interaction.options.getString('password');
+      
+      if (password !== OWNER_PASSWORD) {
+        return await interaction.reply({
+          content: "❌ Invalid password! Only Game Masters can refresh quests.",
+          ephemeral: true
+        });
+      }
+      
+      if (!interaction.channel.isThread()) {
+        return await interaction.reply({
+          content: "❌ This command can only be used in quest threads!",
+          ephemeral: true
+        });
+      }
+      
+      // Check if this is an active quest thread
+      const threadId = interaction.channel.id;
+      const activeQuest = await new Promise((resolve) => {
+        db.get(`
+          SELECT aq.*, p.username, p.discord_id 
+          FROM active_quests aq 
+          JOIN players p ON aq.player_id = p.id 
+          WHERE aq.thread_id = ? AND aq.status = 'active'
+        `, [threadId], (err, row) => {
+          if (err) resolve(null);
           else resolve(row);
         });
       });
-
-      if (!player) {
+      
+      if (!activeQuest) {
         return await interaction.reply({
-          content: `❌ ${targetUser.id === interaction.user.id ? 'You haven\'t' : 'This user hasn\'t'} participated in any quests yet!`,
+          content: "❌ This thread doesn't have an active quest to refresh!",
           ephemeral: true
         });
       }
-
-      const inventory = await new Promise((resolve, reject) => {
-        db.all("SELECT * FROM inventory WHERE player_id = ? ORDER BY item_name", [player.id], (err, rows) => {
-          if (err) reject(err);
-          else resolve(rows);
-        });
-      });
-
-      const xpToNextLevel = 1000 - (player.xp % 1000);
       
-      const statsEmbed = new EmbedBuilder()
-        .setColor(0x0099ff)
-        .setTitle(`📊 ${player.username}'s Stats`)
-        .setThumbnail(targetUser.displayAvatarURL())
+      // Reset the quest creation time to current time (extends by 7 days)
+      db.run("UPDATE active_quests SET created_at = CURRENT_TIMESTAMP WHERE id = ?", [activeQuest.id], (err) => {
+        if (err) {
+          return interaction.reply({
+            content: "❌ Error refreshing quest timer.",
+            ephemeral: true
+          });
+        }
+      });
+      
+      // Clear warning flag
+      const warningKey = `warned_${activeQuest.id}`;
+      if (global.questWarnings && global.questWarnings[warningKey]) {
+        delete global.questWarnings[warningKey];
+      }
+      
+      const refreshEmbed = new EmbedBuilder()
+        .setColor(0x00ff00)
+        .setTitle("🔄 Quest Timer Refreshed!")
+        .setDescription(`Quest timer has been reset to 7 days from now`)
         .addFields([
-          { name: "🏆 Level", value: `${player.level}`, inline: true },
-          { name: "⭐ Total XP", value: `${player.xp}`, inline: true },
-          { name: "📈 XP to Next Level", value: `${xpToNextLevel}`, inline: true }
+          { name: "🎯 Quest Claimer", value: `<@${activeQuest.discord_id}>` },
+          { name: "👤 Refreshed By", value: `${interaction.user.tag}` },
+          { name: "⏰ New Expiry", value: `<t:${Math.floor((Date.now() + CLAIMED_QUEST_TIMEOUT) / 1000)}:R>` }
         ])
         .setTimestamp();
-
-      if (inventory.length > 0) {
-        const inventoryText = inventory
-          .map(item => `${item.item_name} (${item.quantity})`)
-          .join("\n");
-        
-        if (inventoryText.length <= 1024) {
-          statsEmbed.addFields([{ name: "🎒 Inventory", value: inventoryText }]);
-        } else {
-          statsEmbed.addFields([{ name: "🎒 Inventory", value: `${inventory.length} items (too many to display)` }]);
-        }
-      } else {
-        statsEmbed.addFields([{ name: "🎒 Inventory", value: "Empty" }]);
+      
+      await interaction.reply({ embeds: [refreshEmbed] });
+      
+      logToChannel(`Quest timer refreshed by ${interaction.user.tag} for ${activeQuest.username}'s quest`, 'INFO');
+      
+    } else if (commandName === 'randomizer') {
+      if (!interaction.member.permissions.has('Administrator')) {
+        return await interaction.editReply({
+          content: "🚫 You need Administrator permission to use this command."
+        });
       }
 
-      await interaction.reply({ embeds: [statsEmbed] });
+      const roll = Math.random();
+      let mode = "Easy";
+      if (roll < 0.05) mode = "Unique";
+      else if (roll < 0.25) mode = "Hard";
+      else if (roll < 0.6) mode = "Medium";
 
-    } catch (error) {
-      console.error('Error fetching stats:', error);
-      await interaction.reply({
-        content: "❌ An error occurred while fetching stats.",
-        ephemeral: true
+      const quest = pick(quests[mode]);
+      const twist = (mode === "Hard" || mode === "Unique") && chance(20) ? pick(twists) : null;
+      const host = interaction.user.username;
+
+      const fields = [
+        { name: "🛡️ Mode", value: mode, inline: true },
+        { name: "⚔️ Encounter", value: quest.thing },
+        { name: "📍 Requirement", value: quest.requirement },
+        { name: "🎁 Reward", value: quest.reward },
+        { name: "👤 Quest Host", value: host }
+      ];
+
+      if (quest.debuff) fields.push({ name: "🚫 Restriction", value: quest.debuff });
+      if (twist) fields.push({ name: "🎲 Twist", value: twist });
+
+      const embed = new EmbedBuilder()
+        .setColor(mode === "Easy" ? 0x00ccff : mode === "Medium" ? 0xffaa00 : mode === "Hard" ? 0xff4444 : 0x9932CC)
+        .setTitle("🎰 Wakfu Quest Roulette")
+        .addFields(fields)
+        .setTimestamp();
+
+      await interaction.editReply({ embeds: [embed] });
+
+      // Log quest creation
+      logToChannel(`Quest created: ${mode} - "${quest.thing}" by ${interaction.user.tag}`, 'INFO');
+
+      // Create thread for quest claiming
+      const message = await interaction.fetchReply();
+      const thread = await message.startThread({
+        name: `Quest: ${quest.thing.substring(0, 50)}...`,
+        autoArchiveDuration: 1440, // 24 hours
+        reason: 'Quest claiming thread'
       });
+
+      // Create claim button
+      const claimButton = new ButtonBuilder()
+        .setCustomId('claim_quest')
+        .setLabel('🎯 Claim Quest')
+        .setStyle(ButtonStyle.Primary);
+
+      const row = new ActionRowBuilder().addComponents(claimButton);
+
+      const claimEmbed = new EmbedBuilder()
+        .setColor(0x00ff00)
+        .setTitle("🎯 Quest Available!")
+        .setDescription("Would you like to claim this quest? Click the button below!")
+        .addFields([
+          { name: "Quest Host", value: `<@${interaction.user.id}>`, inline: true },
+          { name: "Mode", value: mode, inline: true }
+        ]);
+
+      await thread.send({ 
+        embeds: [claimEmbed], 
+        components: [row],
+        content: `Quest hosted by <@${interaction.user.id}>`
+      });
+
+      // Store quest data for later use
+      global.questData = global.questData || {};
+      global.questData[thread.id] = {
+        quest: quest,
+        mode: mode,
+        hostId: interaction.user.id,
+        twist: twist
+      };
+
+    } else if (commandName === 'giverewards') {
+      const targetUser = interaction.options.getUser('player');
+      
+      // Check if there's an active quest in this thread
+      if (!interaction.channel.isThread()) {
+        return await interaction.editReply({
+          content: "❌ This command can only be used in quest threads!"
+        });
+      }
+
+      // Check if user is the quest host
+      const questData = global.questData?.[interaction.channel.id];
+      if (!questData || questData.hostId !== interaction.user.id) {
+        return await interaction.editReply({
+          content: "❌ Only the quest host can give rewards!"
+        });
+      }
+
+      // Check if the target user claimed this quest
+      db.get("SELECT * FROM active_quests WHERE thread_id = ? AND player_id = (SELECT id FROM players WHERE discord_id = ?)", 
+             [interaction.channel.id, targetUser.id], async (err, questRecord) => {
+        if (err || !questRecord) {
+          return await interaction.editReply({
+            content: "❌ This user hasn't claimed this quest!"
+          });
+        }
+
+        try {
+          // Give XP and level up
+          const levelResult = await updatePlayerXP(questRecord.player_id, questData.quest.xp);
+          
+          // Add items to inventory
+          for (const item of questData.quest.items) {
+            await addItemToInventory(questRecord.player_id, item);
+          }
+
+          // Mark quest as completed
+          db.run("UPDATE active_quests SET status = 'completed' WHERE id = ?", [questRecord.id]);
+
+          const rewardEmbed = new EmbedBuilder()
+            .setColor(0x00ff00)
+            .setTitle("🎁 Quest Rewards Given!")
+            .setDescription(`<@${targetUser.id}> has received their quest rewards!`)
+            .addFields([
+              { name: "XP Gained", value: `+${questData.quest.xp} XP`, inline: true },
+              { name: "Level", value: `${levelResult.oldLevel} → ${levelResult.newLevel}`, inline: true },
+              { name: "Items Received", value: questData.quest.items.join(", ") || "None" }
+            ]);
+
+          if (levelResult.newLevel > levelResult.oldLevel) {
+            rewardEmbed.setDescription(
+              `🎉 <@${targetUser.id}> has leveled up and received their quest rewards!`
+            );
+          }
+
+          await interaction.editReply({ embeds: [rewardEmbed] });
+
+          // Log reward giving
+          logToChannel(`Rewards given: ${questData.quest.xp} XP + items to ${targetUser.tag} by ${interaction.user.tag}`, 'INFO');
+
+        } catch (error) {
+          console.error('Error giving rewards:', error);
+          await interaction.editReply({
+            content: "❌ An error occurred while giving rewards."
+          });
+        }
+      });
+
+    } else if (commandName === 'stats') {
+      const targetUser = interaction.options.getUser('user') || interaction.user;
+      
+      try {
+        const player = await new Promise((resolve, reject) => {
+          db.get("SELECT * FROM players WHERE discord_id = ?", [targetUser.id], (err, row) => {
+            if (err) reject(err);
+            else resolve(row);
+          });
+        });
+
+        if (!player) {
+          return await interaction.editReply({
+            content: `❌ ${targetUser.id === interaction.user.id ? 'You haven\'t' : 'This user hasn\'t'} participated in any quests yet!`
+          });
+        }
+
+        const inventory = await new Promise((resolve, reject) => {
+          db.all("SELECT * FROM inventory WHERE player_id = ? ORDER BY item_name", [player.id], (err, rows) => {
+            if (err) reject(err);
+            else resolve(rows);
+          });
+        });
+
+        const xpToNextLevel = 1000 - (player.xp % 1000);
+        
+        const statsEmbed = new EmbedBuilder()
+          .setColor(0x0099ff)
+          .setTitle(`📊 ${player.username}'s Stats`)
+          .setThumbnail(targetUser.displayAvatarURL())
+          .addFields([
+            { name: "🏆 Level", value: `${player.level}`, inline: true },
+            { name: "⭐ Total XP", value: `${player.xp}`, inline: true },
+            { name: "📈 XP to Next Level", value: `${xpToNextLevel}`, inline: true }
+          ])
+          .setTimestamp();
+
+        if (inventory.length > 0) {
+          const inventoryText = inventory
+            .map(item => `${item.item_name} (${item.quantity})`)
+            .join("\n");
+          
+          if (inventoryText.length <= 1024) {
+            statsEmbed.addFields([{ name: "🎒 Inventory", value: inventoryText }]);
+          } else {
+            statsEmbed.addFields([{ name: "🎒 Inventory", value: `${inventory.length} items (too many to display)` }]);
+          }
+        } else {
+          statsEmbed.addFields([{ name: "🎒 Inventory", value: "Empty" }]);
+        }
+
+        await interaction.editReply({ embeds: [statsEmbed] });
+
+      } catch (error) {
+        console.error('Error fetching stats:', error);
+        await interaction.editReply({
+          content: "❌ An error occurred while fetching stats."
+        });
+      }
+    }
+    
+  } catch (error) {
+    console.error('Error in handleSlashCommand:', error);
+    logToChannel(`Slash command error (${commandName}): ${error.message}`, 'ERROR');
+    
+    try {
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({
+          content: "❌ An error occurred while processing your command. Please try again.",
+          ephemeral: true
+        });
+      } else if (interaction.deferred) {
+        await interaction.editReply({
+          content: "❌ An error occurred while processing your command. Please try again."
+        });
+      }
+    } catch (replyError) {
+      console.error('Error sending command error reply:', replyError);
     }
   }
 }
 
 async function handleButtonClick(interaction) {
-  if (interaction.customId === 'claim_quest') {
-    const threadId = interaction.channel.id;
-    const questData = global.questData?.[threadId];
+  try {
+    await interaction.deferReply({ ephemeral: true });
     
-    if (!questData) {
-      return await interaction.reply({
-        content: "❌ Quest data not found!",
-        ephemeral: true
-      });
-    }
-
-    try {
-      // Create or update player
-      const player = await createOrUpdatePlayer(interaction.user.id, interaction.user.username);
+    if (interaction.customId === 'claim_quest') {
+      const threadId = interaction.channel.id;
+      const questData = global.questData?.[threadId];
       
-      // Check if quest is already claimed
-      db.get("SELECT * FROM active_quests WHERE thread_id = ?", [threadId], async (err, existingQuest) => {
-        if (err) {
-          return await interaction.reply({
-            content: "❌ Database error occurred.",
-            ephemeral: true
-          });
-        }
+      if (!questData) {
+        return await interaction.editReply({
+          content: "❌ Quest data not found!"
+        });
+      }
 
-        if (existingQuest) {
-          return await interaction.reply({
-            content: "❌ This quest has already been claimed!",
-            ephemeral: true
-          });
-        }
-
-        // Claim the quest
-        db.run("INSERT INTO active_quests (thread_id, player_id, quest_host_id, quest_data) VALUES (?, ?, ?, ?)",
-               [threadId, player.id, questData.hostId, JSON.stringify(questData)], async (err) => {
+      try {
+        // Create or update player
+        const player = await createOrUpdatePlayer(interaction.user.id, interaction.user.username);
+        
+        // Check if quest is already claimed
+        db.get("SELECT * FROM active_quests WHERE thread_id = ?", [threadId], async (err, existingQuest) => {
           if (err) {
-            console.error('Error claiming quest:', err);
-            return await interaction.reply({
-              content: "❌ Error claiming quest.",
-              ephemeral: true
+            return await interaction.editReply({
+              content: "❌ Database error occurred."
             });
           }
 
-          const claimEmbed = new EmbedBuilder()
-            .setColor(0x00ff00)
-            .setTitle("✅ Quest Claimed!")
-            .setDescription(`<@${interaction.user.id}> has claimed this quest!`)
-            .addFields([
-              { name: "Quest Host", value: `<@${questData.hostId}>` },
-              { name: "Expected Rewards", value: questData.quest.reward }
-            ])
-            .setFooter({ text: "Good luck on your adventure! The host can use /giverewards when completed." });
+          if (existingQuest) {
+            return await interaction.editReply({
+              content: "❌ This quest has already been claimed!"
+            });
+          }
 
-          await interaction.reply({ embeds: [claimEmbed] });
+          // Claim the quest
+          db.run("INSERT INTO active_quests (thread_id, player_id, quest_host_id, quest_data) VALUES (?, ?, ?, ?)",
+                 [threadId, player.id, questData.hostId, JSON.stringify(questData)], async (err) => {
+            if (err) {
+              console.error('Error claiming quest:', err);
+              return await interaction.editReply({
+                content: "❌ Error claiming quest."
+              });
+            }
 
-          // Log quest claiming
-          logToChannel(`Quest claimed by ${interaction.user.tag} in thread ${threadId}`, 'INFO');
+            const claimEmbed = new EmbedBuilder()
+              .setColor(0x00ff00)
+              .setTitle("✅ Quest Claimed!")
+              .setDescription(`<@${interaction.user.id}> has claimed this quest!`)
+              .addFields([
+                { name: "Quest Host", value: `<@${questData.hostId}>` },
+                { name: "Expected Rewards", value: questData.quest.reward }
+              ])
+              .setFooter({ text: "Good luck on your adventure! The host can use /giverewards when completed." });
 
-          // Disable the claim button
-          const disabledButton = new ButtonBuilder()
-            .setCustomId('claim_quest_disabled')
-            .setLabel('Quest Claimed')
-            .setStyle(ButtonStyle.Secondary)
-            .setDisabled(true);
+            // Send public confirmation
+            await interaction.channel.send({ embeds: [claimEmbed] });
+            
+            // Send private confirmation
+            await interaction.editReply({ 
+              content: "✅ Quest claimed successfully! Good luck on your adventure!"
+            });
 
-          const disabledRow = new ActionRowBuilder().addComponents(disabledButton);
-          
-          await interaction.message.edit({ components: [disabledRow] });
+            // Log quest claiming
+            logToChannel(`Quest claimed by ${interaction.user.tag} in thread ${threadId}`, 'INFO');
+
+            // Disable the claim button
+            const disabledButton = new ButtonBuilder()
+              .setCustomId('claim_quest_disabled')
+              .setLabel('Quest Claimed')
+              .setStyle(ButtonStyle.Secondary)
+              .setDisabled(true);
+
+            const disabledRow = new ActionRowBuilder().addComponents(disabledButton);
+            
+            try {
+              await interaction.message.edit({ components: [disabledRow] });
+            } catch (editError) {
+              console.error('Error disabling button:', editError);
+            }
+          });
         });
-      });
 
-    } catch (error) {
-      console.error('Error in quest claiming:', error);
-      await interaction.reply({
-        content: "❌ An error occurred while claiming the quest.",
-        ephemeral: true
-      });
+      } catch (error) {
+        console.error('Error in quest claiming:', error);
+        await interaction.editReply({
+          content: "❌ An error occurred while claiming the quest."
+        });
+      }
+    }
+    
+  } catch (error) {
+    console.error('Error in handleButtonClick:', error);
+    logToChannel(`Button interaction error: ${error.message}`, 'ERROR');
+    
+    try {
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({
+          content: "❌ An error occurred while processing your interaction. Please try again.",
+          ephemeral: true
+        });
+      } else if (interaction.deferred) {
+        await interaction.editReply({
+          content: "❌ An error occurred while processing your interaction. Please try again."
+        });
+      }
+    } catch (replyError) {
+      console.error('Error sending button error reply:', replyError);
     }
   }
 }
@@ -1311,4 +1382,4 @@ function loginWithRetry(retries = 5) {
     });
 }
 
-loginWithRetry();
+loginWithRetry();loginWithRetry();
